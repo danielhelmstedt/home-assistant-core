@@ -28,6 +28,7 @@ from homeassistant.const import (
 )
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv, issue_registry as ir
+from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import async_track_time_interval
@@ -286,14 +287,18 @@ class BluetoothLETracker(BaseScannerEntity):
     """Track a configured Bluetooth device."""
 
     _attr_has_entity_name = True
+    _attr_name = None
     _attr_should_poll = False
     _attr_source_type = SourceType.BLUETOOTH_LE
+    _attr_device_info: DeviceInfo  # type: ignore[assignment]
 
     def __init__(self, subentry: ConfigSubentry) -> None:
         """Initialize the tracker."""
         self._address = subentry.data[CONF_ADDRESS]
-        self._attr_name = subentry.title
         self._attr_unique_id = self._address
+        self._attr_device_info = DeviceInfo(
+            connections={(CONNECTION_BLUETOOTH, self._address)}, name=subentry.title
+        )
         self._connected = False
 
     @property

@@ -2,9 +2,11 @@
 
 from datetime import timedelta
 import time
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
+from bleak import BleakError
 from freezegun import freeze_time
+import pytest
 from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 from pytest_homeassistant.components.bluetooth import (
     generate_advertisement_data,
@@ -19,6 +21,8 @@ from homeassistant.components.bluetooth import (
     BluetoothServiceInfoBleak,
 )
 from homeassistant.components.bluetooth_le_tracker.const import (
+    CONF_TRACK_BATTERY,
+    DEFAULT_BATTERY_INTERVAL_HOURS,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     SUBENTRY_DEVICE,
@@ -26,12 +30,13 @@ from homeassistant.components.bluetooth_le_tracker.const import (
 from homeassistant.components.device_tracker import CONF_TRACK_NEW
 from homeassistant.const import STATE_HOME, STATE_NOT_HOME, STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.util import dt as dt_util
 
 from .conftest import ADDRESS, SERVICE_INFO
 
 TRACKER = "device_tracker.test_device"
+BATTERY = "sensor.test_device_battery"
 
 
 async def test_present_at_startup(
@@ -43,12 +48,14 @@ async def test_present_at_startup(
     assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
     await hass.async_block_till_done()
     assert hass.states.get(TRACKER).state == STATE_HOME
+    assert hass.states.get(BATTERY) is None
 
 
 async def test_presence_and_unload(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
     entity_registry: er.EntityRegistry,
+    device_registry: dr.DeviceRegistry,
 ) -> None:
     """Track presence and clean up subscriptions on unload."""
     start = time.monotonic()
@@ -57,6 +64,9 @@ async def test_presence_and_unload(
     await hass.async_block_till_done()
     assert hass.states.get(TRACKER).state == STATE_NOT_HOME
     assert entity_registry.async_get(TRACKER).unique_id == ADDRESS
+    assert device_registry.async_get_device_by_connection(
+        (dr.CONNECTION_BLUETOOTH, ADDRESS), mock_config_entry.entry_id
+    )
     inject_bluetooth_service_info(hass, SERVICE_INFO)
     await hass.async_block_till_done()
     assert hass.states.get(TRACKER).state == STATE_HOME
@@ -67,6 +77,135 @@ async def test_presence_and_unload(
     assert hass.states.get(TRACKER).state == STATE_NOT_HOME
     assert await hass.config_entries.async_unload(mock_config_entry.entry_id)
     assert hass.states.get(TRACKER).state == STATE_UNAVAILABLE
+
+
+@pytest.mark.parametrize(
+    ("reading", "expected"),
+    [
+        pytest.param(b"\x00", "0", id="empty-battery"),
+        pytest.param(b"\x64", "100", id="full-battery"),
+        pytest.param(b"\x65", "unavailable", id="invalid-battery"),
+        pytest.param(BleakError("unavailable"), "unavailable", id="connection-error"),
+    ],
+)
+async def test_battery(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    reading: bytes | Exception,
+    expected: str,
+) -> None:
+    """Battery reads handle valid values and connection errors."""
+    mock_config_entry.add_to_hass(hass)
+    subentry = next(iter(mock_config_entry.subentries.values()))
+    hass.config_entries.async_update_subentry(
+        mock_config_entry,
+        subentry,
+        data={
+            **subentry.data,
+            CONF_TRACK_BATTERY: True,
+        },
+    )
+    inject_bluetooth_service_info(hass, SERVICE_INFO)
+    client = MagicMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+    client.read_gatt_char = AsyncMock(side_effect=[reading])
+    with patch(
+        "homeassistant.components.bluetooth_le_tracker.sensor.BleakClient",
+        return_value=client,
+    ):
+        assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert hass.states.get(BATTERY).state == expected
+    client.read_gatt_char.assert_awaited_once()
+
+
+async def test_battery_interval_and_reconfigure(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    entity_registry: er.EntityRegistry,
+) -> None:
+    """Battery checks respect the interval and stop when disabled."""
+    mock_config_entry.add_to_hass(hass)
+    subentry = next(iter(mock_config_entry.subentries.values()))
+    hass.config_entries.async_update_subentry(
+        mock_config_entry,
+        subentry,
+        data={
+            **subentry.data,
+            CONF_TRACK_BATTERY: True,
+        },
+    )
+    inject_bluetooth_service_info(hass, SERVICE_INFO)
+    client = MagicMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+    client.read_gatt_char = AsyncMock(return_value=b"\x32")
+    now = dt_util.utcnow()
+    with (
+        freeze_time(now) as frozen,
+        patch(
+            "homeassistant.components.bluetooth_le_tracker.sensor.BleakClient",
+            return_value=client,
+        ),
+        patch(
+            "homeassistant.components.bluetooth.async_ble_device_from_address",
+            return_value=generate_ble_device(ADDRESS, None),
+        ),
+    ):
+        assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert hass.states.get(BATTERY).state == "50"
+        inject_bluetooth_service_info(hass, SERVICE_INFO)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert client.read_gatt_char.await_count == 1
+        frozen.tick(timedelta(hours=DEFAULT_BATTERY_INTERVAL_HOURS, seconds=1))
+        async_fire_time_changed(hass, dt_util.utcnow())
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert client.read_gatt_char.await_count == 2
+        result = await mock_config_entry.start_subentry_reconfigure_flow(
+            hass, subentry.subentry_id
+        )
+        await hass.config_entries.subentries.async_configure(
+            result["flow_id"],
+            {CONF_TRACK_BATTERY: False},
+        )
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert hass.states.get(BATTERY) is None
+        assert entity_registry.async_get(BATTERY) is None
+        frozen.tick(timedelta(hours=DEFAULT_BATTERY_INTERVAL_HOURS, seconds=1))
+        async_fire_time_changed(hass, dt_util.utcnow())
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert client.read_gatt_char.await_count == 2
+
+
+async def test_battery_reads_when_device_appears(
+    hass: HomeAssistant, mock_config_entry: MockConfigEntry
+) -> None:
+    """Read the battery once a previously absent device is connectable."""
+    mock_config_entry.add_to_hass(hass)
+    subentry = next(iter(mock_config_entry.subentries.values()))
+    hass.config_entries.async_update_subentry(
+        mock_config_entry,
+        subentry,
+        data={**subentry.data, CONF_TRACK_BATTERY: True},
+    )
+    client = MagicMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+    client.read_gatt_char = AsyncMock(return_value=b"\x32")
+    with patch(
+        "homeassistant.components.bluetooth_le_tracker.sensor.BleakClient",
+        return_value=client,
+    ):
+        assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert hass.states.get(BATTERY).state == STATE_UNAVAILABLE
+        client.read_gatt_char.assert_not_awaited()
+        inject_bluetooth_service_info(hass, SERVICE_INFO)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert hass.states.get(BATTERY).state == "50"
+        client.read_gatt_char.assert_awaited_once()
 
 
 async def test_automatic_discovery_disabled(hass: HomeAssistant) -> None:
@@ -132,6 +271,7 @@ async def test_automatic_discovery(
             entity_registry.async_get(TRACKER).config_subentry_id
             == subentry.subentry_id
         )
+        assert hass.states.get(BATTERY) is None
         assert await hass.config_entries.async_reload(entry.entry_id)
         await hass.async_block_till_done()
         assert len(entry.subentries) == 1
