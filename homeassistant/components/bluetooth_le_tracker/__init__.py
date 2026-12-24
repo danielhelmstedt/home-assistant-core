@@ -14,14 +14,14 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_interval
 
 from .const import (
-    CONF_TRACK_BATTERY,
     DEFAULT_SCAN_INTERVAL,
+    DOMAIN,
     MIN_SEEN_NEW,
     SIGNAL_DEVICE_ADDED,
     SUBENTRY_DEVICE,
 )
 
-PLATFORMS = [Platform.DEVICE_TRACKER, Platform.SENSOR]
+PLATFORMS = [Platform.DEVICE_TRACKER]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -67,12 +67,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
                 subentry_type=SUBENTRY_DEVICE,
                 unique_id=address,
                 title=name or address,
-                data=MappingProxyType(
-                    {
-                        CONF_ADDRESS: address,
-                        CONF_TRACK_BATTERY: False,
-                    }
-                ),
+                data=MappingProxyType({CONF_ADDRESS: address}),
             )
             pending_internal_updates += 1
             hass.config_entries.async_add_subentry(entry, subentry)
